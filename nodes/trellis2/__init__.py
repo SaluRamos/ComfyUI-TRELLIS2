@@ -53,7 +53,8 @@ def _get_trellis2_models_dir():
     """Get the ComfyUI/models/trellis2 directory."""
     try:
         import folder_paths
-        models_dir = os.path.join(folder_paths.models_dir, "trellis2")
+        candidates = folder_paths.get_folder_paths("trellis2")
+        models_dir = next((path for path in candidates if os.path.isfile(os.path.join(path, "pipeline.json"))), os.path.join(folder_paths.models_dir, "trellis2"))
     except ImportError:
         models_dir = os.path.join(os.path.dirname(__file__), "..", "..", "..", "models", "trellis2")
     os.makedirs(models_dir, exist_ok=True)

@@ -24,7 +24,12 @@ try:
 except Exception as e:
     log.warning(f"failed to register TRELLIS2 model configs: {e}")
 
-NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS = register_nodes()
+import torch
+if torch.xpu.is_available():
+    from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+    log.info("Intel XPU: native nodes with PyTorch sparse operations")
+else:
+    NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS = register_nodes()
 
 
 WEB_DIRECTORY = "./web"

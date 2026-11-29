@@ -1,3 +1,4 @@
+from ..xpu_backend import accelerator
 from typing import *
 import logging
 import torch
@@ -542,7 +543,7 @@ class SparseResBlockC2S3d(nn.Module):
             SubMConv3dFunction, _partition_octree
         )
 
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
         _v = lambda: _ma() // 1048576
         device = h.feats.device
         N = h.feats.shape[0]
@@ -573,7 +574,7 @@ class SparseResBlockC2S3d(nn.Module):
         h.data['feats'] = torch.empty(0, device='cpu')
         x.data['feats'] = torch.empty(0, device='cpu')
         del h, x
-        torch.cuda.empty_cache()
+        accelerator().empty_cache()
         print(f"[C2S3d] TILED feats offloaded, alloc={_v()}MB", flush=True)
 
         fine_h_list = []
@@ -633,7 +634,7 @@ class SparseResBlockC2S3d(nn.Module):
             del interior_conv, tile_x, interior_coords, tile_subdiv
             del fine_h, fine_x, new_coords, interior_mask, halo_mask
             del interior_in_halo, interior_global, idx, gather
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             print(f"[C2S3d] TILED tile {ti+1}/{len(tiles)}: N_int={N_int:,} "
                   f"fine={output_size:,} alloc={_v()}MB", flush=True)
 
@@ -656,7 +657,7 @@ class SparseResBlockC2S3d(nn.Module):
         return h_fine, x_fine_feats_cpu
 
     def _forward(self, x: sp.SparseTensor, subdiv: sp.SparseTensor = None) -> sp.SparseTensor:
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
         _v = lambda: _ma() // 1048576
         if self.pred_subdiv:
             subdiv = self.to_subdiv(x)
@@ -670,7 +671,7 @@ class SparseResBlockC2S3d(nn.Module):
         subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None
 
         # --- TILED PATH: fused conv1->C2S, never materializes full conv1 output ---
-        if self._low_vram and N > 1_000_000:
+        if self._low_vram and N > 1_000_000 and h.device.type == "cuda":
             h, x_feats_cpu = self._tiled_conv1_c2s(h, x, subdiv_binarized)
             del subdiv_binarized
         else:
@@ -678,8 +679,8 @@ class SparseResBlockC2S3d(nn.Module):
             if self._low_vram:
                 x_feats_cpu = x.feats.to('cpu', non_blocking=True)
                 x = x.replace(torch.empty(0, dtype=x.feats.dtype, device=x.feats.device))
-                torch.cuda.current_stream().synchronize()
-                torch.cuda.empty_cache()
+                accelerator().current_stream().synchronize()
+                accelerator().empty_cache()
                 print(f"[C2S3d] x.feats offloaded before conv1: alloc={_v()}MB", flush=True)
             h = self.conv1(h)
             print(f"[C2S3d] post-conv1: h={h.feats.shape} alloc={_v()}MB", flush=True)
@@ -698,8 +699,8 @@ class SparseResBlockC2S3d(nn.Module):
             print(f"[C2S3d] post-C2S: N={h.feats.shape[0]:,} h={h.feats.shape[1]}ch x={x.feats.shape[1]}ch alloc={_v()}MB", flush=True)
             x_feats_cpu = x.feats.to('cpu', non_blocking=True)
             del x
-            torch.cuda.current_stream().synchronize()
-            torch.cuda.empty_cache()
+            accelerator().current_stream().synchronize()
+            accelerator().empty_cache()
             print(f"[C2S3d] x offloaded to CPU, pre-conv2: alloc={_v()}MB", flush=True)
 
         # --- conv2 + skip (shared by both paths) ---
@@ -713,9 +714,9 @@ class SparseResBlockC2S3d(nn.Module):
             # (2+ GB) stays on GPU and even a small chunk can't fit.
             dev = h.feats.device
             h_cpu = h.feats.to('cpu', non_blocking=True)
-            torch.cuda.current_stream().synchronize()
+            accelerator().current_stream().synchronize()
             h = h.replace(torch.empty(0, dtype=h_cpu.dtype, device=dev))
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             print(f"[C2S3d] h.feats offloaded for chunked norm2+silu: alloc={_v()}MB", flush=True)
             out_chunks = []
             for i in range(0, N, _CHUNK):
@@ -724,7 +725,7 @@ class SparseResBlockC2S3d(nn.Module):
                 del c
             h = h.replace(torch.cat(out_chunks).to(dev))
             del out_chunks, h_cpu
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             print(f"[C2S3d] after chunked norm2+silu: alloc={_v()}MB", flush=True)
         else:
             h = h.replace(self.norm2(h.feats))
@@ -798,9 +799,9 @@ class SparseConvNeXtBlock3d(nn.Module):
             # At 18M+ voxels, even one full tensor exceeds available VRAM.
             dev = h.feats.device
             h_cpu = h.feats.to('cpu', non_blocking=True)
-            torch.cuda.current_stream().synchronize()
+            accelerator().current_stream().synchronize()
             del h
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             if self.low_vram:
                 x.clear_spatial_cache()
 
@@ -1062,7 +1063,7 @@ class SparseUnetVaeDecoder(nn.Module):
         pbar = comfy.utils.ProgressBar(total_blocks + 1)
 
         h = self.from_latent(x)
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
 
         subs = []
         for i, res in enumerate(self.blocks):
@@ -1085,9 +1086,9 @@ class SparseUnetVaeDecoder(nn.Module):
             dev = h.feats.device
             norm_shape = h.feats.shape[-1:]
             h_cpu = h.feats.to('cpu', non_blocking=True)
-            torch.cuda.current_stream().synchronize()
+            accelerator().current_stream().synchronize()
             h = h.replace(torch.empty(0, dtype=h_cpu.dtype, device=dev))
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             chunks = [F.layer_norm(h_cpu[i:i+_CHUNK].to(dev), norm_shape).cpu()
                       for i in range(0, h_cpu.shape[0], _CHUNK)]
             h = h.replace(torch.cat(chunks).to(dev))
@@ -1119,7 +1120,7 @@ class SparseUnetVaeDecoder(nn.Module):
 # Section 3: FlexiDualGrid VAE (from fdg_vae.py)
 # ============================================================================
 
-from o_voxel_vb_ap.convert import tiled_flexible_dual_grid_to_mesh as _tiled_vb
+from ..geometry_backend import tiled_flexible_dual_grid_to_mesh as _tiled_vb
 import comfy.model_management as _cmm
 
 
@@ -1148,7 +1149,7 @@ class Mesh:
         return self.to('cpu')
 
     def fill_holes(self, max_hole_perimeter=3e-2):
-        import cumesh_vb as cumesh
+        from ..geometry_backend import mesh_backend as cumesh
         device = _cmm.get_torch_device()
         vertices = self.vertices.to(device)
         faces = self.faces.to(device)
@@ -1172,7 +1173,7 @@ class Mesh:
         self.faces = new_faces.to(self.device)
 
     def remove_faces(self, face_mask: torch.Tensor):
-        import cumesh_vb as cumesh
+        from ..geometry_backend import mesh_backend as cumesh
         device = _cmm.get_torch_device()
         vertices = self.vertices.to(device)
         faces = self.faces.to(device)
@@ -1184,7 +1185,7 @@ class Mesh:
         self.faces = new_faces.to(self.device)
 
     def simplify(self, target=1000000, verbose: bool = False, options: dict = {}):
-        import cumesh_vb as cumesh
+        from ..geometry_backend import mesh_backend as cumesh
         device = _cmm.get_torch_device()
         vertices = self.vertices.to(device)
         faces = self.faces.to(device)
@@ -1242,7 +1243,7 @@ class MeshWithVoxel(Mesh, Voxel):
         )
 
     def query_attrs(self, xyz):
-        from flex_gemm_ap.ops.grid_sample import grid_sample_3d
+        from ..geometry_backend import grid_sample_3d
         grid = ((xyz - self.origin) / self.voxel_size).reshape(1, -1, 3)
         vertex_attrs = grid_sample_3d(
             self.attrs,
@@ -1347,7 +1348,7 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
             elif hasattr(item, 'clear_spatial_cache'):
                 item.clear_spatial_cache()
         del x
-        torch.cuda.empty_cache()
+        accelerator().empty_cache()
 
         # Extract the 7 output channels with activations, free h
         coords = h.coords[:, 1:]
@@ -1358,7 +1359,7 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
         del h, out_list
 
         # Free everything possible before mesh extraction
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
         _v = lambda: _ma() // 1048576
         print(f"[FlexiDecoder] pre-cleanup: alloc={_v()}MB", flush=True)
         self.to('cpu')
@@ -1367,10 +1368,10 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
         for ei, item in enumerate(extra):
             if isinstance(item, (list, tuple)):
                 for si, sub in enumerate(item):
-                    if hasattr(sub, 'feats') and sub.feats.is_cuda:
+                    if hasattr(sub, 'feats') and sub.feats.device.type != "cpu":
                         print(f"[FlexiDecoder] extra[{ei}][{si}] feats={sub.feats.shape} on {sub.feats.device}, {sub.feats.numel()*sub.feats.element_size()//1048576}MB", flush=True)
                         extra[ei][si] = sub.replace(sub.feats.cpu())
-            elif hasattr(item, 'feats') and item.feats.is_cuda:
+            elif hasattr(item, 'feats') and item.feats.device.type != "cpu":
                 print(f"[FlexiDecoder] extra[{ei}] feats={item.feats.shape} on {item.feats.device}, {item.feats.numel()*item.feats.element_size()//1048576}MB", flush=True)
                 extra[ei] = item.replace(item.feats.cpu())
         print(f"[FlexiDecoder] subs to CPU: alloc={_v()}MB", flush=True)
@@ -1379,7 +1380,7 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
         print(f"[FlexiDecoder] vertices.feats: {vertices.feats.shape} {vertices.feats.device} {vertices.feats.numel()*vertices.feats.element_size()//1048576}MB", flush=True)
         print(f"[FlexiDecoder] intersected.feats: {intersected.feats.shape} {intersected.feats.device} {intersected.feats.numel()*intersected.feats.element_size()//1048576}MB", flush=True)
         print(f"[FlexiDecoder] quad_lerp.feats: {quad_lerp.feats.shape} {quad_lerp.feats.device} {quad_lerp.feats.numel()*quad_lerp.feats.element_size()//1048576}MB", flush=True)
-        torch.cuda.empty_cache()
+        accelerator().empty_cache()
         print(f"[FlexiDecoder] post-cleanup: alloc={_v()}MB, starting mesh extraction", flush=True)
 
         mesh = [Mesh(*_tiled_vb(

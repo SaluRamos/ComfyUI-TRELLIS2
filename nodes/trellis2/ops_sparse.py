@@ -7,3 +7,7 @@ from comfy.ops_sparse import (  # noqa: F401
     get_conv_backend,
     set_conv_backend,
 )
+
+import torch
+if torch.xpu.is_available():
+    from ..xpu_backend import disable_weight_init, manual_cast

@@ -5,6 +5,7 @@ plus TRELLIS2-specific spatial ops that don't belong in ComfyUI core.
 from typing import *
 import torch
 import torch.nn as nn
+from ..xpu_backend import accelerator
 
 def set_attn_backend(backend: str) -> None:
     pass  # auto-detected on first use via comfy_sparse_attn
@@ -217,7 +218,7 @@ class SparseChannel2Spatial(nn.Module):
         else:
             new_coords, idx, subidx = cache
 
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
         N_in = x.feats.shape[0]
         feats_mb = x.feats.numel() * x.feats.element_size() // 1048576
         N_out = new_coords.shape[0]
@@ -231,10 +232,10 @@ class SparseChannel2Spatial(nn.Module):
         if feats_mb > 256:
             x_feats_cpu = x.feats.reshape(N_in * self.factor ** DIM, -1).cpu()
             x.data['feats'] = None  # release GPU feats
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             print(f"[C2S] offloaded {feats_mb}MB to CPU, alloc={_ma()//1048576}MB", flush=True)
             gather_idx = idx * self.factor ** DIM + subidx
-            if gather_idx.is_cuda:
+            if gather_idx.device.type != 'cpu':
                 gather_idx = gather_idx.cpu()
             new_feats = x_feats_cpu[gather_idx].to(new_coords.device)
             del x_feats_cpu, gather_idx

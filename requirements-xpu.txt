@@ -1,0 +1,11 @@
+-r requirements.txt
+opencv-python-headless
+plyfile
+timm
+easydict
+imageio
+xatlas
+rtree
+kornia
+transformers
+einops

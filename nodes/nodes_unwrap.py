@@ -1,3 +1,4 @@
+from .xpu_backend import accelerator
 """Modular mesh processing nodes for TRELLIS.2."""
 import gc
 import os
@@ -17,9 +18,9 @@ def _log_vram(label):
     import sys
     import torch
     if torch.cuda.is_available():
-        alloc = torch.cuda.memory_allocated() / 1024**2
-        reserved = torch.cuda.memory_reserved() / 1024**2
-        peak = torch.cuda.max_memory_allocated() / 1024**2
+        alloc = accelerator().memory_allocated() / 1024**2
+        reserved = accelerator().memory_reserved() / 1024**2
+        peak = accelerator().max_memory_allocated() / 1024**2
         msg = f"[VRAM] {label}: alloc={alloc:.0f}MB reserved={reserved:.0f}MB peak={peak:.0f}MB"
         logger.info(msg)
         print(msg, file=sys.stderr, flush=True)
@@ -69,7 +70,7 @@ Parameters:
         remesh_band=1.0,
     ):
         import torch
-        import cumesh_vb as CuMesh
+        from .geometry_backend import mesh_backend as CuMesh
         import trimesh as Trimesh
 
         logger.info(f"Simplify: {len(trimesh.vertices)} vertices, {len(trimesh.faces)} faces -> {target_face_count} target")
@@ -78,7 +79,7 @@ Parameters:
 
         device = comfy.model_management.get_torch_device()
 
-        torch.cuda.reset_peak_memory_stats()
+        accelerator().reset_peak_memory_stats()
         _log_vram("Simplify Start")
 
         # Convert to torch tensors (TRIMESH is already in internal Z-up)
@@ -205,7 +206,7 @@ TIP: Simplify mesh first! UV unwrapping 10M faces takes forever.""",
         chart_smooth_strength=1,
     ):
         import torch
-        import cumesh_vb as CuMesh
+        from .geometry_backend import mesh_backend as CuMesh
         import trimesh as Trimesh
 
         logger.info(f"UV Unwrap: {len(trimesh.vertices)} vertices, {len(trimesh.faces)} faces")
@@ -327,7 +328,7 @@ Output mesh has UVs and normals ready for Rasterize PBR.""",
         chart_smooth_strength=1,
     ):
         import torch
-        import cumesh_vb as CuMesh
+        from .geometry_backend import mesh_backend as CuMesh
         import trimesh as Trimesh
 
         # Extract remesh toggle parameters
@@ -344,7 +345,7 @@ Output mesh has UVs and normals ready for Rasterize PBR.""",
 
         comfy.model_management.throw_exception_if_processing_interrupted()
         device = comfy.model_management.get_torch_device()
-        torch.cuda.reset_peak_memory_stats()
+        accelerator().reset_peak_memory_stats()
         _log_vram("ProcessMesh Start")
 
         # TRIMESH is already in internal Z-up
@@ -352,7 +353,7 @@ Output mesh has UVs and normals ready for Rasterize PBR.""",
         faces = torch.tensor(trimesh.faces, dtype=torch.int32).to(device)
 
         import sys
-        _ma = torch.cuda.memory_allocated
+        _ma = accelerator().memory_allocated
         _v = lambda: _ma() // 1048576
         def _print(msg):
             print(f"[ProcessMesh] {msg} (alloc={_v()}MB)", file=sys.stderr, flush=True)
@@ -537,8 +538,8 @@ Parameters:
     ):
         import torch
         import cv2
-        import cumesh_vb as CuMesh
-        from flex_gemm_ap.ops.grid_sample import grid_sample_3d
+        from .geometry_backend import mesh_backend as CuMesh
+        from .geometry_backend import grid_sample_3d
         import trimesh as Trimesh
 
         # Check for UVs
@@ -590,7 +591,7 @@ Parameters:
 
         # BVH projection: snap texel positions back to original mesh surface
         if original_mesh is not None:
-            import cumesh_vb as CuMesh
+            from .geometry_backend import mesh_backend as CuMesh
             orig_verts = torch.tensor(original_mesh.vertices, dtype=torch.float32).to(device)
             orig_faces = torch.tensor(original_mesh.faces, dtype=torch.int32).to(device)
             bvh = CuMesh.cuBVH(orig_verts, orig_faces)
@@ -730,6 +731,8 @@ def remesh_narrow_band_dc_lowmem(
     steps to avoid materializing huge intermediate tensors.
     """
     import torch
+    if comfy.model_management.get_torch_device().type == 'xpu':
+        raise RuntimeError('Dual Contouring remeshing requires CUDA. On Intel XPU, select remesh=off; simplification and UV unwrapping use CPU backends.')
     from cumesh_vb import _C
     from cumesh_vb.bvh import cuBVH
     from cumesh_vb.remeshing import _init_hashmap
@@ -837,7 +840,7 @@ def remesh_narrow_band_dc_lowmem(
 
     # Free hashmap_vert — no longer needed
     del hashmap_vert, grid_verts, distances_vert, pts_vert
-    torch.cuda.empty_cache()
+    accelerator().empty_cache()
 
     # --- 4. Chunked Topology Generation ---
     if verbose:
@@ -1038,6 +1041,9 @@ def _rasterize_uv(vertices, faces, uvs, texture_size, device):
         valid_pos: [N, 3] 3D positions for covered pixels
     """
     import torch
+    if device.type == "xpu":
+        from .geometry_backend import rasterize_uv
+        return rasterize_uv(vertices, faces, uvs, texture_size, device)
     import drtk
 
     chunk_size = 100_000
@@ -1126,11 +1132,11 @@ Takes the voxelgrid_npz_path from "Shape to Textured Mesh" and:
         import json
         import torch
         import cv2
-        import cumesh_vb as CuMesh
-        from flex_gemm_ap.ops.grid_sample import grid_sample_3d
+        from .geometry_backend import mesh_backend as CuMesh
+        from .geometry_backend import grid_sample_3d
         import trimesh as Trimesh
 
-        torch.cuda.empty_cache()
+        accelerator().empty_cache()
 
         # --- 1. Load voxelgrid NPZ ---
         logger.info(f"ExportGLB: loading {voxelgrid_path}")
@@ -1162,7 +1168,7 @@ Takes the voxelgrid_npz_path from "Shape to Textured Mesh" and:
             vertices, faces = premesh.read()
             vertices, faces = vertices.cpu(), faces.cpu()
             del premesh
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             logger.info(f"Pre-simplified: {vertices.shape[0]} verts, {faces.shape[0]} faces")
 
         # --- 3. DC remesh ---
@@ -1186,7 +1192,7 @@ Takes the voxelgrid_npz_path from "Shape to Textured Mesh" and:
             vertices = new_verts.cpu()
             faces = new_faces.cpu()
             del new_verts, new_faces
-            torch.cuda.empty_cache()
+            accelerator().empty_cache()
             logger.info(f"Remeshed: {vertices.shape[0]} verts, {faces.shape[0]} faces")
             logger.info(f"  faces min={faces.min().item()} max={faces.max().item()} n_verts={vertices.shape[0]}")
             has_invalid = (faces < 0).any().item() or (faces >= vertices.shape[0]).any().item()

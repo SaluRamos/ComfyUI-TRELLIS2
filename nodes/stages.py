@@ -1,3 +1,4 @@
+from .xpu_backend import accelerator
 """
 TRELLIS2 pipeline stages.
 
@@ -102,7 +103,7 @@ def _encode_mesh_to_shape_slat(vertices, faces, resolution, device):
         shape_slat SparseTensor
     """
     from .trellis2.sparse import SparseTensor
-    import o_voxel_vb_ap
+    from .geometry_backend import voxel_backend as o_voxel_vb_ap
 
     voxel_indices, dual_vertices, intersected = o_voxel_vb_ap.convert.mesh_to_flexible_dual_grid(
         vertices.cpu(),
@@ -121,7 +122,7 @@ def _encode_mesh_to_shape_slat(vertices, faces, resolution, device):
     coords = torch.cat([batch_col, voxel_indices], dim=1).to(device)
 
     import sys
-    _ma = torch.cuda.memory_allocated
+    _ma = accelerator().memory_allocated
     print(f"[encode] voxelized: {voxel_indices.shape[0]} voxels at resolution={resolution}", file=sys.stderr, flush=True)
     print(f"[encode] voxel_indices: {voxel_indices.device}, dual_vertices: {dual_vertices.device}, intersected: {intersected.device}", file=sys.stderr, flush=True)
     print(f"[encode] coords: {coords.shape} {coords.device}", file=sys.stderr, flush=True)
@@ -166,7 +167,8 @@ def _get_trellis2_models_dir():
     """Get the ComfyUI/models/trellis2 directory."""
     try:
         import folder_paths
-        models_dir = os.path.join(folder_paths.models_dir, "trellis2")
+        candidates = folder_paths.get_folder_paths("trellis2")
+        models_dir = next((path for path in candidates if os.path.isfile(os.path.join(path, "pipeline.json"))), os.path.join(folder_paths.models_dir, "trellis2"))
     except ImportError:
         models_dir = os.path.join(os.path.dirname(__file__), "..", "..", "models", "trellis2")
     os.makedirs(models_dir, exist_ok=True)
@@ -259,7 +261,6 @@ def _load_model(model_key, device=None):
 
     if device is None:
         device = comfy.model_management.get_torch_device()
-
     offload_device = comfy.model_management.unet_offload_device()
 
     if model_key not in _model_patchers:
@@ -349,6 +350,9 @@ def _load_dinov3(device=None):
 
     if device is None:
         device = comfy.model_management.get_torch_device()
+    # DINOv3 exhausts Level Zero resources on Arc; keep conditioning on CPU.
+    if device.type == 'xpu':
+        device = torch.device('cpu')
     offload_device = comfy.model_management.unet_offload_device()
 
     if 'dinov3' not in _model_patchers:
@@ -362,7 +366,8 @@ def _load_dinov3(device=None):
         )
         _model_patchers['dinov3'] = patcher
 
-    comfy.model_management.load_models_gpu([_model_patchers['dinov3']])
+    if device.type != 'cpu':
+        comfy.model_management.load_models_gpu([_model_patchers['dinov3']])
     return _dinov3_model
 
 
@@ -605,14 +610,14 @@ def _sample_shape_slat_cascade(
         hr_resolution -= 128
 
     # Move data to CPU to free GPU memory before loading HR model
-    mem_before = torch.cuda.memory_allocated() / 1024**2
+    mem_before = accelerator().memory_allocated() / 1024**2
     cond_on_cpu = {k: v.cpu() if torch.is_tensor(v) else v for k, v in cond.items()}
     hr_coords_cpu = hr_coords.cpu()
     coords_cpu = final_coords.cpu()
     del hr_coords, final_coords, quant_coords, cond
     gc.collect()
     comfy.model_management.soft_empty_cache()
-    mem_after = torch.cuda.memory_allocated() / 1024**2
+    mem_after = accelerator().memory_allocated() / 1024**2
     log.info(f"HR cleanup: {mem_before:.0f} -> {mem_after:.0f} MB")
 
     # ---- HR pass ----
@@ -894,7 +899,7 @@ def run_shape_generation(
         Tuple of (mesh_vertices, mesh_faces, shape_slat_data, subs_data)
     """
     import comfy.utils
-    import cumesh_vb as CuMesh
+    from .geometry_backend import mesh_backend as CuMesh
 
     _init_config()
 
@@ -934,7 +939,7 @@ def run_shape_generation(
 
     # 2. Sample shape structured latent
     comfy.model_management.throw_exception_if_processing_interrupted()
-    torch.cuda.reset_peak_memory_stats()
+    accelerator().reset_peak_memory_stats()
 
     if resolution == '512':
         shape_slat = _sample_shape_slat(
@@ -972,7 +977,7 @@ def run_shape_generation(
     comfy.model_management.throw_exception_if_processing_interrupted()
     meshes, subs = _decode_shape_slat(shape_slat, res, compute_dtype)
 
-    peak_mem = torch.cuda.max_memory_allocated() / 1024**2
+    peak_mem = accelerator().max_memory_allocated() / 1024**2
     log.info(f"Shape generation peak VRAM: {peak_mem:.0f} MB")
     pbar.update(1)
 
@@ -988,7 +993,7 @@ def run_shape_generation(
     subs_data = _serialize_for_ipc(subs)
     del shape_slat, subs, meshes
     gc.collect()
-    torch.cuda.empty_cache()
+    accelerator().empty_cache()
 
     # Save raw mesh — ProcessMesh handles cleanup (unify, fill holes, etc.)
     raw_mesh_vertices = mesh.vertices.cpu()
@@ -1216,7 +1221,7 @@ def run_multiview_shape_generation(
         Tuple of (mesh_vertices, mesh_faces, shape_slat_data, subs_data)
     """
     import comfy.utils
-    import cumesh_vb as CuMesh
+    from .geometry_backend import mesh_backend as CuMesh
 
     _init_config()
 
@@ -1266,7 +1271,7 @@ def run_multiview_shape_generation(
 
     # 2. Sample shape structured latent
     comfy.model_management.throw_exception_if_processing_interrupted()
-    torch.cuda.reset_peak_memory_stats()
+    accelerator().reset_peak_memory_stats()
 
     if resolution == '512':
         view_conds_512 = {
@@ -1321,7 +1326,7 @@ def run_multiview_shape_generation(
     comfy.model_management.throw_exception_if_processing_interrupted()
     meshes, subs = _decode_shape_slat(shape_slat, res, compute_dtype)
 
-    peak_mem = torch.cuda.max_memory_allocated() / 1024**2
+    peak_mem = accelerator().max_memory_allocated() / 1024**2
     log.info(f"Multi-view shape generation peak VRAM: {peak_mem:.0f} MB")
     pbar.update(1)
 
@@ -1417,7 +1422,7 @@ def run_texture_generation(
     }
 
     torch.manual_seed(seed)
-    torch.cuda.reset_peak_memory_stats()
+    accelerator().reset_peak_memory_stats()
 
     tex_slat = _sample_tex_slat(
         tex_cond, tex_model_key, shape_slat,
@@ -1435,7 +1440,7 @@ def run_texture_generation(
     del tex_slat
     comfy.model_management.soft_empty_cache()
 
-    peak_mem = torch.cuda.max_memory_allocated() / 1024**2
+    peak_mem = accelerator().max_memory_allocated() / 1024**2
     log.info(f"Texture generation peak VRAM: {peak_mem:.0f} MB")
     pbar.update(1)
 
@@ -1582,7 +1587,7 @@ def run_texture_mesh(
     }
 
     torch.manual_seed(seed)
-    torch.cuda.reset_peak_memory_stats()
+    accelerator().reset_peak_memory_stats()
 
     tex_slat = _sample_tex_slat(
         tex_cond, tex_model_key, shape_slat,
@@ -1608,7 +1613,7 @@ def run_texture_mesh(
     del tex_slat
     comfy.model_management.soft_empty_cache()
 
-    peak_mem = torch.cuda.max_memory_allocated() / 1024**2
+    peak_mem = accelerator().max_memory_allocated() / 1024**2
     log.info(f"Standalone texture peak VRAM: {peak_mem:.0f} MB")
     pbar.update(1)
 
@@ -1649,7 +1654,7 @@ def run_refine_mesh(
         Tuple of (mesh_vertices, mesh_faces, shape_slat_data, subs_data)
     """
     import comfy.utils
-    import cumesh_vb as CuMesh
+    from .geometry_backend import mesh_backend as CuMesh
     from .trellis2.sparse import SparseTensor
     from .trellis2.samplers import FlowEulerGuidanceIntervalSampler
 
@@ -1735,7 +1740,7 @@ def run_refine_mesh(
     del cond_cpu, coords_cpu
 
     torch.manual_seed(seed)
-    torch.cuda.reset_peak_memory_stats()
+    accelerator().reset_peak_memory_stats()
 
     noise = SparseTensor(
         feats=torch.randn(hr_final_coords.shape[0], flow_model.in_channels, device=device, dtype=compute_dtype),
@@ -1772,7 +1777,7 @@ def run_refine_mesh(
     comfy.model_management.throw_exception_if_processing_interrupted()
     meshes, subs = _decode_shape_slat(shape_slat, hr_resolution, compute_dtype)
 
-    peak_mem = torch.cuda.max_memory_allocated() / 1024**2
+    peak_mem = accelerator().max_memory_allocated() / 1024**2
     log.info(f"Mesh refinement peak VRAM: {peak_mem:.0f} MB")
 
     mesh = meshes[0]

@@ -1,3 +1,4 @@
+from .xpu_backend import accelerator
 """Inference nodes for TRELLIS.2 Image-to-3D generation."""
 import logging
 import comfy.model_management
@@ -630,7 +631,7 @@ Parameters:
 
         if simplify or fill_holes:
             import torch
-            import cumesh_vb as CuMesh
+            from .geometry_backend import mesh_backend as CuMesh
 
             device = comfy.model_management.get_torch_device()
 

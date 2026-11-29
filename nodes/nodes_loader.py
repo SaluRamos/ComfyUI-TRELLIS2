@@ -49,7 +49,9 @@ Attention backend:
 - flash_attn: FlashAttention (requires flash_attn package)
 - xformers: Memory-efficient attention (requires xformers package)
 - sdpa: PyTorch native scaled_dot_product_attention (PyTorch >= 2.0)
-- sageattn: SageAttention (fastest, requires sageattention package)""",
+- sageattn: SageAttention (fastest, requires sageattention package)
+
+Intel GPUs automatically use SDPA.""",
             inputs=[
                 io.Combo.Input("resolution", options=RESOLUTION_MODES, default='1024_cascade'),
                 io.Combo.Input("precision", options=["auto", "bf16", "fp16", "fp32"],
@@ -89,6 +91,8 @@ Attention backend:
         # Sparse/varlen attention: handled by attention_sparse.py (auto-detects best backend)
         from .trellis2.model import set_backend as set_dense_backend
         from .trellis2.sparse import set_attn_backend as set_sparse_backend
+        if device.type == "xpu":
+            attn_backend = "sdpa"
         set_dense_backend(attn_backend)
         set_sparse_backend(attn_backend)
         log.info(f"Attention backend configured: {attn_backend}")

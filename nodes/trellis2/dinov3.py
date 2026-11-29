@@ -320,7 +320,9 @@ class DinoV3FeatureExtractor:
 
         # Use ComfyUI models directory for cache
         import folder_paths
-        cache_dir = os.path.join(folder_paths.models_dir, "dinov3")
+        candidates = folder_paths.get_folder_paths("dinov3")
+        cache_dir = next((path for path in candidates if _find_local_safetensors(path)),
+                         os.path.join(folder_paths.models_dir, "dinov3"))
         os.makedirs(cache_dir, exist_ok=True)
 
         # Priority 1: Check for clean local safetensors file
@@ -364,10 +366,11 @@ class DinoV3FeatureExtractor:
         # Use ComfyUI-native dtype detection: bf16 if GPU supports it, else fp32.
         # fp16 is NOT allowed — DINOv3 ViT-L overflows at layer 1 in fp16.
         import sys
-        device = comfy.model_management.get_torch_device()
-        compute_dtype = comfy.model_management.vae_dtype(device, allowed_dtypes=[torch.bfloat16])
+        device = next(self.model.parameters()).device
+        compute_dtype = (torch.float32 if device.type == 'cpu' else
+                         comfy.model_management.vae_dtype(device, allowed_dtypes=[torch.bfloat16]))
         print(f"[TRELLIS2] DinoV3 conditioning: dtype={compute_dtype}", file=sys.stderr)
-        image = image.to(dtype=compute_dtype)
+        image = image.to(device=device, dtype=compute_dtype)
         hidden_states = self.model.embeddings(image, bool_masked_pos=None)
         position_embeddings = self.model.rope_embeddings(image)
 
@@ -393,7 +396,7 @@ class DinoV3FeatureExtractor:
         Returns:
             A tensor of shape (B, N, D) where N is the number of patches and D is the feature dimension.
         """
-        device = comfy.model_management.get_torch_device()
+        device = next(self.model.parameters()).device
         if isinstance(image, torch.Tensor):
             assert image.ndim == 4, "Image tensor should be batched (B, C, H, W)"
         elif isinstance(image, list):
